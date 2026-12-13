@@ -407,10 +407,18 @@ static inline void nn_npanel_avx512(
     double beta, double *c, ptrdiff_t ldc)
 {
     constexpr int MR_MAIN = (NVECS == 1) ? 8 : 6;
+    const bool compact_panels = lda <= 64 && ldc <= 64;
     int p = 0;
     for (; p + 2 * MR_MAIN <= M; p += MR_MAIN)
     {
-        nn_micro_avx512<MR_MAIN, NVECS, true>(a + p * lda, lda, d, ldb, c + p * ldc, ldc, K, m_last, alpha, beta);
+        if (compact_panels)
+        {
+            nn_micro_avx512<MR_MAIN, NVECS, false>(a + p * lda, lda, d, ldb, c + p * ldc, ldc, K, m_last, alpha, beta);
+        }
+        else
+        {
+            nn_micro_avx512<MR_MAIN, NVECS, true>(a + p * lda, lda, d, ldb, c + p * ldc, ldc, K, m_last, alpha, beta);
+        }
     }
     if (p + MR_MAIN <= M)
     {

@@ -37,13 +37,13 @@ class PhiOperator
     int get_rows() const { return rows_; }
     int get_cols() const { return cols_; }
 
-    // get phi of the big grid
-    // the dimension of phi is num_mgrids * (\sum_{i=0}^{atoms_->size()} atoms_[i]->nw)
+    // get phi of the big grid, packed as [atom][mgrid][nw]
+    // each atom occupies num_mgrids * nw contiguous values
     template <typename T>
     void set_phi(T *phi) const;
 
     // get phi and the gradient of phi of the big grid
-    // the dimension of phi and dphi is num_mgrids * (\sum_{i=0}^{atoms_->size()} atoms_[i]->nw)
+    // phi and dphi are packed as [atom][mgrid][nw]
     // if you do not need phi, you can set phi to nullptr.
     void set_phi_dphi(
         double *phi,
@@ -52,7 +52,7 @@ class PhiOperator
         double *dphi_z) const;
 
     // get the hessian of the wave function values of the big grid
-    // the dimension of ddphi is num_mgrids * (\sum_{i=0}^{atoms_->size()} atoms_[i]->nw)
+    // ddphi is packed as [atom][mgrid][nw]
     void set_ddphi(
         double *ddphi_xx,
         double *ddphi_xy,
@@ -146,6 +146,8 @@ class PhiOperator
     }
 
     bool is_atom_on_mgrid(int atom_idx, int mgrid_idx) const { return is_atom_on_mgrid_[atom_idx * rows_ + mgrid_idx]; }
+
+    int atom_phi_offset_(int atom_idx) const { return rows_ * atoms_startidx_[atom_idx]; }
 
     // the row number of the phi matrix
     // rows_ = biggrid_->get_mgrids_num()

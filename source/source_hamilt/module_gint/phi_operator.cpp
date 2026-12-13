@@ -1,9 +1,45 @@
 #include "phi_operator.h"
+#include "gint_small_gemm.h"
 #include "source_base/global_function.h"
 #include "source_base/matrix.h"
 #include "source_base/module_external/blas_connector.h"
 
 #include <cassert>
+
+namespace
+{
+
+void small_gemm_tn(
+    int m, int n, int k, double alpha, const double *a, int lda,
+    const double *b, int ldb, double beta, double *c, int ldc)
+{
+    gint_gemm::dgemm_tn(m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
+}
+
+void small_gemm_tn(
+    int m, int n, int k, float alpha, const float *a, int lda,
+    const float *b, int ldb, float beta, float *c, int ldc)
+{
+    BlasConnector::gemm('T', 'N', m, n, k, alpha, a, lda, b, ldb, beta, c, ldc,
+        base_device::AbacusDevice_t::CpuDevice);
+}
+
+void small_gemm_nn(
+    int m, int n, int k, double alpha, const double *a, int lda,
+    const double *b, int ldb, double beta, double *c, int ldc)
+{
+    gint_gemm::dgemm_nn(m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
+}
+
+void small_gemm_nn(
+    int m, int n, int k, float alpha, const float *a, int lda,
+    const float *b, int ldb, float beta, float *c, int ldc)
+{
+    BlasConnector::gemm('N', 'N', m, n, k, alpha, a, lda, b, ldb, beta, c, ldc,
+        base_device::AbacusDevice_t::CpuDevice);
+}
+
+} // namespace
 
 namespace ModuleGint
 {
@@ -347,8 +383,8 @@ void PhiOperator::phi_mul_dm(
 
             const Tin alpha = is_symm ? 2.0 : 1.0;
             constexpr Tin beta = 1.0;
-            BlasConnector::gemm(
-                'N', 'N', len, atoms_phi_len_[j], atoms_phi_len_[i], alpha,
+            small_gemm_nn(
+                len, atoms_phi_len_[j], atoms_phi_len_[i], alpha,
                 &phi[start_idx * cols_ + atoms_startidx_[i]], cols_, dm_mat->get_pointer(), atoms_phi_len_[j], beta,
                 &target[start_idx * cols_ + atoms_startidx_[j]], cols_);
         }
@@ -427,10 +463,9 @@ void PhiOperator::phi_mul_phi(
             ModuleBase::GlobalFunc::ZEROS(tmp_hr.data(), n_i * n_j);
 
             constexpr Tin alpha = 1, beta = 1;
-            BlasConnector::gemm(
-                'T', 'N', n_i, n_j, len, alpha, phi_i + start_idx * cols_ + atoms_startidx_[i], cols_,
-                phi_j + start_idx * cols_ + atoms_startidx_[j], cols_, beta, tmp_hr.data(), n_j,
-                base_device::AbacusDevice_t::CpuDevice);
+            small_gemm_tn(
+                n_i, n_j, len, alpha, phi_i + start_idx * cols_ + atoms_startidx_[i], cols_,
+                phi_j + start_idx * cols_ + atoms_startidx_[j], cols_, beta, tmp_hr.data(), n_j);
 
             result->add_array_ts(tmp_hr.data());
         }

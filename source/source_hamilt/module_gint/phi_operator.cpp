@@ -374,18 +374,17 @@ void PhiOperator::phi_mul_dm(
         {
             const auto atom_j = biggrid_->get_atom(j);
             const Vec3i r_j = atom_j->get_R();
-            const auto dm_mat = dm.find_matrix(atom_i->get_iat(), atom_j->get_iat(), r_i - r_j);
-
-            if (dm_mat == nullptr)
-            {
-                continue;
-            }
-
             const int start_idx = get_atom_pair_start_end_idx_(i, j).first;
             const int end_idx = get_atom_pair_start_end_idx_(i, j).second;
             const int len = end_idx - start_idx + 1;
 
             if (len <= 0)
+            {
+                continue;
+            }
+
+            const auto dm_mat = dm.find_matrix(atom_i->get_iat(), atom_j->get_iat(), r_i - r_j);
+            if (dm_mat == nullptr)
             {
                 continue;
             }
@@ -461,13 +460,6 @@ void PhiOperator::phi_mul_phi(
                 continue;
             }
 
-            const auto result = hr.find_matrix(iat_i, iat_j, r_i - r_j);
-
-            if (result == nullptr)
-            {
-                continue;
-            }
-
             const int start_idx = get_atom_pair_start_end_idx_(i, j).first;
             const int end_idx = get_atom_pair_start_end_idx_(i, j).second;
             const int len = end_idx - start_idx + 1;
@@ -477,12 +469,18 @@ void PhiOperator::phi_mul_phi(
                 continue;
             }
 
+            const auto result = hr.find_matrix(iat_i, iat_j, r_i - r_j);
+            if (result == nullptr)
+            {
+                continue;
+            }
+
             const int input_start_i = phi_offset_i + start_idx * n_i;
             const int input_start_j = atom_phi_offset_(j) + start_idx * n_j;
             tmp_hr.resize(n_i * n_j);
-            ModuleBase::GlobalFunc::ZEROS(tmp_hr.data(), n_i * n_j);
 
-            constexpr Tin alpha = 1, beta = 1;
+            constexpr Tin alpha = 1;
+            constexpr Tin beta = 0;
             small_gemm_tn(
                 n_i, n_j, len, alpha, phi_i + input_start_i, n_i,
                 phi_j + input_start_j, n_j, beta, tmp_hr.data(), n_j);

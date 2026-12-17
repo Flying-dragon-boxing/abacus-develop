@@ -1,5 +1,7 @@
 #include "../libxc_abacus.h"
 #include "../libxc_host.h"
+#include "../xc_functional.h"
+#include "source_estate/module_charge/charge.h"
 #include <functional>
 
 #include "gtest/gtest.h"
@@ -365,6 +367,56 @@ TEST_F(LibxcToolsSgnVxcTest, Nspin2CrossSigmaIgnored)
     EXPECT_DOUBLE_EQ(sgn.first[1], 1.0);
     EXPECT_DOUBLE_EQ(sgn.second[0], 1.0);
     EXPECT_DOUBLE_EQ(sgn.second[1], 1.0);
+}
+
+TEST(LibxcToolsVtxcTest, VtxcUsesValenceDensityWithNlcc)
+{
+    constexpr std::size_t nrxx = 4;
+    ModulePW::PW_Basis rhopw;
+    rhopw.nrxx = nrxx;
+    rhopw.npw = nrxx;
+    rhopw.nmaxgr = nrxx;
+    rhopw.nxyz = nrxx;
+    std::vector<ModuleBase::Vector3<double>> gcar(nrxx, ModuleBase::Vector3<double>(1.0, 0.0, 0.0));
+    rhopw.gcar = gcar.data();
+
+    Charge chr;
+    chr.rhopw = &rhopw;
+    std::vector<double> rho0(nrxx, 0.0);
+    std::vector<double> rho1(nrxx, 0.0);
+    std::vector<double> rho2(nrxx, 0.0);
+    std::vector<double> rho3(nrxx, 0.0);
+    std::vector<double*> rho_ptrs = {rho0.data(), rho1.data(), rho2.data(), rho3.data()};
+    chr.rho = rho_ptrs.data();
+    std::vector<double> rho_core = {0.2, 0.6, 1.0, 1.4};
+    chr.rho_core = rho_core.data();
+
+    // Non-zero core density with zero valence density: v must be non-zero,
+    // etxc must be non-zero, and vtxc = \int v_xc * rho_valence must vanish
+    // for nspin=1, nspin=2, and noncollinear nspin=4.
+    const std::vector<int> hse_ids = {XC_HYB_GGA_XC_HSE06};
+    const std::tuple<double, double, ModuleBase::matrix> r_nspin1 = XC_Functional_Libxc::v_xc_libxc(
+        hse_ids, nrxx, 10.0, 1.0, &chr, 1, false, false, 0, nullptr, 0.25, 0.11);
+    EXPECT_GT(std::abs(std::get<0>(r_nspin1)), 1e-3);
+    EXPECT_NEAR(std::get<1>(r_nspin1), 0.0, 1e-12);
+    EXPECT_GT(std::abs(std::get<2>(r_nspin1)(0, 1)), 1e-3);
+
+    const std::tuple<double, double, ModuleBase::matrix> r_nspin2 = XC_Functional_Libxc::v_xc_libxc(
+        hse_ids, nrxx, 10.0, 1.0, &chr, 2, false, false, 0, nullptr, 0.25, 0.11);
+    EXPECT_GT(std::abs(std::get<0>(r_nspin2)), 1e-3);
+    EXPECT_NEAR(std::get<1>(r_nspin2), 0.0, 1e-12);
+    EXPECT_GT(std::abs(std::get<2>(r_nspin2)(0, 1)), 1e-3);
+
+    const std::tuple<double, double, ModuleBase::matrix> r_nspin4 = XC_Functional_Libxc::v_xc_libxc(
+        hse_ids, nrxx, 10.0, 1.0, &chr, 4, true, false, 0, nullptr, 0.25, 0.11);
+    EXPECT_GT(std::abs(std::get<0>(r_nspin4)), 1e-3);
+    EXPECT_NEAR(std::get<1>(r_nspin4), 0.0, 1e-12);
+    EXPECT_GT(std::abs(std::get<2>(r_nspin4)(0, 1)), 1e-3);
+
+    // Null out raw pointers borrowed from stack vectors before ~Charge() runs.
+    chr.rhopw = nullptr;
+    chr.rho = nullptr;
+    chr.rho_core = nullptr;
 }
 
 #endif

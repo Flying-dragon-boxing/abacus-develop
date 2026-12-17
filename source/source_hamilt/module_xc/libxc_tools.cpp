@@ -522,7 +522,10 @@ std::pair<double, ModuleBase::matrix> XC_Functional_Libxc::convert_vtxc_v(
             const std::size_t index = ir * nspin + is;
             const double v_tmp = ModuleBase::e2 * vrho[index] * sgn_vrho[index];
             v(is, ir) += v_tmp;
-            vtxc += v_tmp * rho[index];
+            // vtxc must use the valence-only density (chr->rho) rather than rho
+            // (which includes rho_core); otherwise -(etxc - vtxc)/omega + stress_cc
+            // double-counts the NLCC core contribution in diagonal stress.
+            vtxc += v_tmp * chr->rho[is][ir];
         }
     }
 
@@ -539,7 +542,7 @@ std::pair<double, ModuleBase::matrix> XC_Functional_Libxc::convert_vtxc_v(
         {
             for (std::size_t ir = 0; ir < nrxx; ++ir)
             {
-                rvtxc += dh[is][ir] * rho[ir * nspin + is];
+                rvtxc += dh[is][ir] * chr->rho[is][ir];
                 v(is, ir) -= dh[is][ir];
             }
         }

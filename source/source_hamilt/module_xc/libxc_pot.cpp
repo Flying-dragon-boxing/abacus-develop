@@ -508,12 +508,12 @@ std::tuple<double, double, ModuleBase::matrix> XC_Functional_Libxc::v_xc_libxc( 
         v = XC_Functional_Libxc::convert_v_nspin4(nrxx, chr, amag, v, has_mag);
     }
 
-    if (use_lca)
+    if (4 == nspin_in && has_mag)
     {
-        // Define vtxc from the potential that this routine actually returns.
-        // The nonlinear core density belongs to the XC energy graph, but the
-        // electronic variational density here is the four-channel valence
-        // density stored in chr->rho.
+        // Define vtxc from the final four-channel potential and the valence
+        // density chr->rho. In noncollinear nspin=4 mode, convert_vtxc_v saw
+        // the collapsed two-channel spin density rather than the 4 channels,
+        // and the core charge rho_core belongs only to etxc / stress_cc.
         vtxc = 0.0;
 #ifdef _OPENMP
 #pragma omp parallel for collapse(2) reduction(+ : vtxc) schedule(static, 256)

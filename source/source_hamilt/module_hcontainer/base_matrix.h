@@ -1,9 +1,10 @@
 #ifndef BASE_MATRIX_H
 #define BASE_MATRIX_H
 
+#include <atomic>
 #include <cassert>
+#include <cstdint>
 #include <iostream>
-#include <mutex>
 
 namespace hamilt
 {
@@ -111,7 +112,7 @@ class BaseMatrix
 
     void add_array_ts(T *array)
     {
-        std::lock_guard<std::mutex> lock(mtx);
+        SpinGuard guard(lock_flag_);
         const int size = nrow_local * ncol_local;
         for (int i = 0; i < size; ++i)
         {
@@ -125,7 +126,7 @@ class BaseMatrix
     template <typename TSrc>
     void add_array_ts(const TSrc *array)
     {
-        std::lock_guard<std::mutex> lock(mtx);
+        SpinGuard guard(lock_flag_);
         const int size = nrow_local * ncol_local;
         for (int i = 0; i < size; ++i)
         {
@@ -134,6 +135,26 @@ class BaseMatrix
     }
 
   private:
+    struct SpinGuard
+    {
+        std::atomic<uint8_t> &flag;
+        explicit SpinGuard(std::atomic<uint8_t> &f) : flag(f)
+        {
+            while (flag.exchange(1, std::memory_order_acquire))
+            {
+                while (flag.load(std::memory_order_relaxed))
+                {
+#if defined(__x86_64__) || defined(_M_X64)
+                    __builtin_ia32_pause();
+#endif
+                }
+            }
+        }
+        ~SpinGuard() { flag.store(0, std::memory_order_release); }
+        SpinGuard(const SpinGuard &) = delete;
+        SpinGuard &operator=(const SpinGuard &) = delete;
+    };
+
     bool allocated = false;
 
     // pointer for accessing data
@@ -144,8 +165,8 @@ class BaseMatrix
 
     // int current_multiple = 0;
 
-    // for thread safe
-    mutable std::mutex mtx;
+    // Lightweight 1-byte spinlock for thread-safe block accumulation without pthread_mutex overhead.
+    mutable std::atomic<uint8_t> lock_flag_{0};
     // number of rows and columns
     int nrow_local = 0;
     int ncol_local = 0;

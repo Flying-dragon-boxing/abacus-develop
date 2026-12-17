@@ -87,6 +87,7 @@ class TwoCenterTable
     int ntab_ = 0;     //!< number of table entries
     int nr_ = 0;       //!< number of radial points of each table
     double rmax_= 0.0; //!< cutoff radius of the table
+    double dr_ = 0.0;  //!< uniform radial grid spacing rmax_ / (nr_ - 1)
     double* rgrid_ = nullptr;
 
     /// Table of size ntype x lmax that stores the number of radial functions of given type and l

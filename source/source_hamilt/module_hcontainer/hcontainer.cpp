@@ -1187,17 +1187,35 @@ void HContainer<T>::insert_ijrs(const std::vector<int> *ijrs, const UnitCell &uc
         const int atom_j = *ijr_p++;
         // get number of R
         const int number_R = *ijr_p++;
-        for (int k = 0; k < number_R; ++k)
+        if (!this->gamma_only && number_R > 0 && this->find_pair(atom_i, atom_j) == nullptr)
         {
-            int r_index[3];
-            // get R index
-            r_index[0] = *ijr_p++;
-            r_index[1] = *ijr_p++;
-            r_index[2] = *ijr_p++;
-            // insert this IJ AtomPair
             AtomPair<T> tmp_ap(
-                atom_i, atom_j, r_index[0], r_index[1], r_index[2], orb_index.data(), orb_index.data(), ucell.nat);
+                atom_i, atom_j, ijr_p[0], ijr_p[1], ijr_p[2], orb_index.data(), orb_index.data(), ucell.nat);
+            tmp_ap.reserve_R(number_R);
+            ijr_p += 3;
+            for (int k = 1; k < number_R; ++k)
+            {
+                const int rx = *ijr_p++;
+                const int ry = *ijr_p++;
+                const int rz = *ijr_p++;
+                tmp_ap.append_R_unchecked(rx, ry, rz);
+            }
             this->insert_pair(tmp_ap);
+        }
+        else
+        {
+            for (int k = 0; k < number_R; ++k)
+            {
+                int r_index[3];
+                // get R index
+                r_index[0] = *ijr_p++;
+                r_index[1] = *ijr_p++;
+                r_index[2] = *ijr_p++;
+                // insert this IJ AtomPair
+                AtomPair<T> tmp_ap(
+                    atom_i, atom_j, r_index[0], r_index[1], r_index[2], orb_index.data(), orb_index.data(), ucell.nat);
+                this->insert_pair(tmp_ap);
+            }
         }
     }
 }

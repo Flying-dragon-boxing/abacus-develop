@@ -1,9 +1,101 @@
 #include "phi_operator.h"
+#include "gint_small_gemm.hpp"
 #include "source_base/global_function.h"
 #include "source_base/matrix.h"
 #include "source_base/module_external/blas_connector.h"
 
 #include <cassert>
+#include <cstdlib>
+#include <iostream>
+#include <map>
+#include <mutex>
+#include <tuple>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+namespace
+{
+
+using GemmStatsKey = std::tuple<char, int, int, int, int, int, int, int>;
+
+std::map<GemmStatsKey, std::size_t> &gemm_stats()
+{
+    static std::map<GemmStatsKey, std::size_t> stats;
+    return stats;
+}
+
+std::mutex &gemm_stats_mutex()
+{
+    static std::mutex mutex;
+    return mutex;
+}
+
+void print_gemm_stats()
+{
+    std::lock_guard<std::mutex> lock(gemm_stats_mutex());
+    for (const auto &entry : gemm_stats())
+    {
+        const GemmStatsKey &key = entry.first;
+        std::cerr << "GEMM_STATS trans=" << std::get<0>(key) << " m=" << std::get<1>(key)
+                  << " n=" << std::get<2>(key) << " k=" << std::get<3>(key)
+                  << " lda=" << std::get<4>(key) << " ldb=" << std::get<5>(key)
+                  << " ldc=" << std::get<6>(key) << " beta=" << std::get<7>(key)
+                  << " count=" << entry.second << '\n';
+    }
+}
+
+void record_gemm(
+    char transa, int m, int n, int k, int lda, int ldb, int ldc, int beta)
+{
+    static const bool enabled = std::getenv("ABACUS_GEMM_STATS") != nullptr;
+    static const bool trace = std::getenv("ABACUS_GEMM_TRACE") != nullptr;
+    if (trace)
+    {
+        std::cerr << "GEMM_TRACE trans=" << transa << " m=" << m << " n=" << n << " k=" << k
+                  << " lda=" << lda << " ldb=" << ldb << " ldc=" << ldc << " beta=" << beta << '\n';
+    }
+    if (!enabled)
+    {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(gemm_stats_mutex());
+    ++gemm_stats()[std::make_tuple(transa, m, n, k, lda, ldb, ldc, beta)];
+    static std::once_flag once;
+    std::call_once(once, []() { std::atexit(print_gemm_stats); });
+}
+
+void small_gemm_tn(
+    int m, int n, int k, double alpha, const double *a, int lda,
+    const double *b, int ldb, double beta, double *c, int ldc)
+{
+    gint_gemm::dgemm_tn(m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
+}
+
+void small_gemm_tn(
+    int m, int n, int k, float alpha, const float *a, int lda,
+    const float *b, int ldb, float beta, float *c, int ldc)
+{
+    BlasConnector::gemm('T', 'N', m, n, k, alpha, a, lda, b, ldb, beta, c, ldc,
+        base_device::AbacusDevice_t::CpuDevice);
+}
+
+void small_gemm_nn(
+    int m, int n, int k, double alpha, const double *a, int lda,
+    const double *b, int ldb, double beta, double *c, int ldc)
+{
+    gint_gemm::dgemm_nn(m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
+}
+
+void small_gemm_nn(
+    int m, int n, int k, float alpha, const float *a, int lda,
+    const float *b, int ldb, float beta, float *c, int ldc)
+{
+    BlasConnector::gemm('N', 'N', m, n, k, alpha, a, lda, b, ldb, beta, c, ldc,
+        base_device::AbacusDevice_t::CpuDevice);
+}
+
+} // namespace
 
 namespace ModuleGint
 {
@@ -21,13 +113,33 @@ void PhiOperator::set_bgrid(std::shared_ptr<const BigGrid> biggrid)
     // init is_atom_on_mgrid_ and atom_rcoords_
     const int atoms_num = biggrid_->get_atoms_num();
     atom_rcoords_.resize(atoms_num);
-    is_atom_on_mgrid_.resize(biggrid_->get_mgrids_num() * atoms_num);
+    is_atom_on_mgrid_.resize(rows_ * atoms_num);
+    const bool use_mask = (rows_ <= 64);
+    if (use_mask)
+    {
+        atom_mgrid_masks_.resize(atoms_num);
+    }
     for (int i = 0; i < atoms_num; ++i)
     {
-        biggrid_->set_atom_relative_coords(biggrid_->get_atom(i), atom_rcoords_[i]);
+        const GintAtom *atom = biggrid_->get_atom(i);
+        const double rcut2 = atom->get_rcut() * atom->get_rcut();
+        biggrid_->set_atom_relative_coords(atom, atom_rcoords_[i]);
+        uint64_t mask = 0;
+        uint8_t *row_flags = is_atom_on_mgrid_.data() + i * rows_;
+        const Vec3d *rcoords = atom_rcoords_[i].data();
         for (int j = 0; j < rows_; ++j)
         {
-            is_atom_on_mgrid_[i * rows_ + j] = atom_rcoords_[i][j].norm() <= biggrid_->get_atom(i)->get_rcut();
+            const Vec3d &r = rcoords[j];
+            const bool on = (r.x * r.x + r.y * r.y + r.z * r.z) <= rcut2;
+            row_flags[j] = on ? 1 : 0;
+            if (use_mask && on)
+            {
+                mask |= (uint64_t{1} << j);
+            }
+        }
+        if (use_mask)
+        {
+            atom_mgrid_masks_[i] = mask;
         }
     }
 
@@ -44,14 +156,16 @@ void PhiOperator::set_phi_dphi(
     for (int i = 0; i < biggrid_->get_atoms_num(); ++i)
     {
         const GintAtom* const atom = biggrid_->get_atom(i);
-        atom->set_phi_dphi(atom_rcoords_[i], cols_, phi, dphi_x, dphi_y, dphi_z);
+        const int nw = atom->get_nw();
+        atom->set_phi_dphi(atom_rcoords_[i], nw, phi, dphi_x, dphi_y, dphi_z);
+        const int offset = rows_ * nw;
         if (phi != nullptr)
         {
-            phi += atom->get_nw();
+            phi += offset;
         }
-        dphi_x += atom->get_nw();
-        dphi_y += atom->get_nw();
-        dphi_z += atom->get_nw();
+        dphi_x += offset;
+        dphi_y += offset;
+        dphi_z += offset;
     }
 }
 
@@ -66,13 +180,15 @@ void PhiOperator::set_ddphi(
     for (int i = 0; i < biggrid_->get_atoms_num(); ++i)
     {
         const GintAtom* const atom = biggrid_->get_atom(i);
-        atom->set_ddphi(atom_rcoords_[i], cols_, ddphi_xx, ddphi_xy, ddphi_xz, ddphi_yy, ddphi_yz, ddphi_zz);
-        ddphi_xx += atom->get_nw();
-        ddphi_xy += atom->get_nw();
-        ddphi_xz += atom->get_nw();
-        ddphi_yy += atom->get_nw();
-        ddphi_yz += atom->get_nw();
-        ddphi_zz += atom->get_nw();
+        const int nw = atom->get_nw();
+        atom->set_ddphi(atom_rcoords_[i], nw, ddphi_xx, ddphi_xy, ddphi_xz, ddphi_yy, ddphi_yz, ddphi_zz);
+        const int offset = rows_ * nw;
+        ddphi_xx += offset;
+        ddphi_xy += offset;
+        ddphi_xz += offset;
+        ddphi_yy += offset;
+        ddphi_yz += offset;
+        ddphi_zz += offset;
     }
 }
 
@@ -86,14 +202,14 @@ void PhiOperator::phi_dot_dphi(
     for (int i = 0; i < biggrid_->get_atoms_num(); ++i)
     {
         const int iat = biggrid_->get_atom(i)->get_iat();
-        const int start_idx = atoms_startidx_[i];
+        const int atom_offset = atom_phi_offset_(i);
         const int phi_len = atoms_phi_len_[i];
         double rx = 0, ry = 0, rz = 0;
         for (int j = 0; j < biggrid_->get_mgrids_num(); ++j)
         {
             for (int k = 0; k < phi_len; ++k)
             {
-                int idx = j * cols_ + start_idx + k;
+                int idx = atom_offset + j * phi_len + k;
                 const double phi_val = phi[idx];
                 rx += phi_val * dphi_x[idx];
                 ry += phi_val * dphi_y[idx];
@@ -118,11 +234,12 @@ void PhiOperator::phi_dot_dphi_r(
     {
         for (int j = 0; j < biggrid_->get_atoms_num(); ++j)
         {
-            const int start_idx = atoms_startidx_[j];
+            const int atom_offset = atom_phi_offset_(j);
+            const int nw = atoms_phi_len_[j];
             const Vec3d &r3 = atom_rcoords_[j][i];
-            for (int k = 0; k < atoms_phi_len_[j]; ++k)
+            for (int k = 0; k < nw; ++k)
             {
-                const int idx = i * cols_ + start_idx + k;
+                const int idx = atom_offset + i * nw + k;
                 const double phi_val = phi[idx];
                 sxx += phi_val * dphi_x[idx] * r3[0];
                 sxy += phi_val * dphi_x[idx] * r3[1];
@@ -151,16 +268,17 @@ void PhiOperator::cal_env_gamma(
     {
         const GintAtom* const atom = biggrid_->get_atom(i);
         const int iw_start = atom->get_start_iw();
-        const int start_idx = atoms_startidx_[i];
+        const int atom_offset = atom_phi_offset_(i);
+        const int nw = atom->get_nw();
         for (int j = 0; j < biggrid_->get_mgrids_num(); ++j)
         {
             if (is_atom_on_mgrid(i, j))
             {
                 double tmp = 0.0;
                 int iw_lo = trace_lo[iw_start];
-                for (int iw = 0; iw < atom->get_nw(); ++iw, ++iw_lo)
+                for (int iw = 0; iw < nw; ++iw, ++iw_lo)
                 {
-                    tmp += phi[j * cols_ + start_idx + iw] * wfc[iw_lo];
+                    tmp += phi[atom_offset + j * nw + iw] * wfc[iw_lo];
                 }
                 rho[mgrid_lidx_[j]] += tmp;
             }
@@ -188,12 +306,13 @@ void PhiOperator::cal_env_k(
         const Vec3d r_gint(atom->get_R());
         const double arg = -(kvec_d[ik] * r_gint) * ModuleBase::TWO_PI;
         const std::complex<double> kphase = std::complex<double>(cos(arg), sin(arg));
-        const int start_idx = atoms_startidx_[i];
+        const int atom_offset = atom_phi_offset_(i);
+        const int nw = atom->get_nw();
         for (int j = 0; j < biggrid_->get_mgrids_num(); ++j)
         {
             if (is_atom_on_mgrid(i, j))
             {
-                const int phi_start_idx = j * cols_ + start_idx;
+                const int phi_start_idx = atom_offset + j * nw;
                 for (int ipol = 0; ipol < npol; ++ipol)
                 {
                     std::complex<double> tmp{0.0, 0.0};
@@ -219,6 +338,31 @@ void PhiOperator::init_atom_pair_idx_()
     atom_pair_range_.resize(atoms_num * (atoms_num + 1) / 2);
     int mgrids_num = biggrid_->get_mgrids_num();
     int atom_pair_idx = 0;
+#if defined(__GNUC__) || defined(__clang__)
+    if (mgrids_num <= 64)
+    {
+        for (int i = 0; i < atoms_num; ++i)
+        {
+            const uint64_t mask_i = atom_mgrid_masks_[i];
+            for (int j = i; j < atoms_num; ++j)
+            {
+                const uint64_t common = mask_i & atom_mgrid_masks_[j];
+                if (common == 0)
+                {
+                    atom_pair_range_[atom_pair_idx].first = mgrids_num;
+                    atom_pair_range_[atom_pair_idx].second = -1;
+                }
+                else
+                {
+                    atom_pair_range_[atom_pair_idx].first = __builtin_ctzll(common);
+                    atom_pair_range_[atom_pair_idx].second = 63 - __builtin_clzll(common);
+                }
+                atom_pair_idx++;
+            }
+        }
+        return;
+    }
+#endif
     for (int i = 0; i < atoms_num; ++i)
     {
         // only calculate the upper triangle matrix
@@ -292,8 +436,8 @@ void PhiOperator::set_phi(T *phi) const
     for (int i = 0; i < biggrid_->get_atoms_num(); ++i)
     {
         const GintAtom* const atom = biggrid_->get_atom(i);
-        atom->set_phi(atom_rcoords_[i], cols_, phi);
-        phi += atom->get_nw();
+        atom->set_phi(atom_rcoords_[i], atom->get_nw(), phi);
+        phi += rows_ * atom->get_nw();
     }
 }
 
@@ -312,6 +456,8 @@ void PhiOperator::phi_mul_dm(
     {
         const GintAtom* const atom_i = biggrid_->get_atom(i);
         const Vec3i r_i = atom_i->get_R();
+        const int n_i = atoms_phi_len_[i];
+        const int phi_offset_i = atom_phi_offset_(i);
 
         if (is_symm)
         {
@@ -319,8 +465,8 @@ void PhiOperator::phi_mul_dm(
             constexpr Tin alpha = 1.0;
             constexpr Tin beta = 1.0;
             BlasConnector::symm_cm(
-                'L', 'U', atoms_phi_len_[i], rows_, alpha, dm_mat->get_pointer(), atoms_phi_len_[i],
-                &phi[0 * cols_ + atoms_startidx_[i]], cols_, beta, &target[0 * cols_ + atoms_startidx_[i]], cols_);
+                'L', 'U', n_i, rows_, alpha, dm_mat->get_pointer(), n_i,
+                &phi[phi_offset_i], n_i, beta, &target[phi_offset_i], n_i);
         }
 
         const int start = is_symm ? i + 1 : 0;
@@ -345,12 +491,17 @@ void PhiOperator::phi_mul_dm(
                 continue;
             }
 
+            const int n_j = atoms_phi_len_[j];
+            const int phi_offset_j = atom_phi_offset_(j);
+            const int input_start = phi_offset_i + start_idx * n_i;
+            const int output_start = phi_offset_j + start_idx * n_j;
             const Tin alpha = is_symm ? 2.0 : 1.0;
             constexpr Tin beta = 1.0;
-            BlasConnector::gemm(
-                'N', 'N', len, atoms_phi_len_[j], atoms_phi_len_[i], alpha,
-                &phi[start_idx * cols_ + atoms_startidx_[i]], cols_, dm_mat->get_pointer(), atoms_phi_len_[j], beta,
-                &target[start_idx * cols_ + atoms_startidx_[j]], cols_);
+            record_gemm('N', len, n_j, n_i, n_i, n_j, n_j, 1);
+            small_gemm_nn(
+                len, n_j, n_i, alpha,
+                &phi[input_start], n_i, dm_mat->get_pointer(), n_j, beta,
+                &target[output_start], n_j);
         }
     }
 
@@ -365,16 +516,43 @@ void PhiOperator::phi_mul_vldr3(
     T *const result) const
 {
     int idx = 0;
-    for (int i = 0; i < biggrid_->get_mgrids_num(); i++)
+    for (int i = 0; i < biggrid_->get_atoms_num(); ++i)
     {
-        T vldr3_mgrid = vl[mgrid_lidx_[i]] * dr3;
-        for (int j = 0; j < cols_; j++)
+        const int nw = atoms_phi_len_[i];
+        for (int j = 0; j < rows_; ++j)
         {
-            result[idx] = phi[idx] * vldr3_mgrid;
-            idx++;
+            const T vldr3_mgrid = vl[mgrid_lidx_[j]] * dr3;
+            for (int k = 0; k < nw; ++k)
+            {
+                result[idx] = phi[idx] * vldr3_mgrid;
+                ++idx;
+            }
         }
     }
 }
+
+namespace
+{
+
+inline double *get_tmp_hr_buf(std::vector<double> &dbuf, std::vector<float> & /*fbuf*/, size_t n, double *)
+{
+    if (dbuf.size() < n)
+    {
+        dbuf.resize(n);
+    }
+    return dbuf.data();
+}
+
+inline float *get_tmp_hr_buf(std::vector<double> & /*dbuf*/, std::vector<float> &fbuf, size_t n, float *)
+{
+    if (fbuf.size() < n)
+    {
+        fbuf.resize(n);
+    }
+    return fbuf.data();
+}
+
+} // namespace
 
 template <typename Tin>
 void PhiOperator::phi_mul_phi(
@@ -383,20 +561,39 @@ void PhiOperator::phi_mul_phi(
     HContainer<double> &hr,
     const TriPart part) const
 {
-    std::vector<Tin> tmp_hr;
-    for (int i = 0; i < biggrid_->get_atoms_num(); ++i)
+    const int atoms_num = biggrid_->get_atoms_num();
+    if (atoms_num == 0)
     {
+        return;
+    }
+
+    int i_offset = 0;
+#ifdef _OPENMP
+    const int nthr = omp_get_num_threads();
+    if (nthr > 1 && atoms_num > 1)
+    {
+        i_offset = (omp_get_thread_num() * atoms_num) / nthr;
+    }
+#endif
+
+    const bool is_gamma = hr.is_gamma_only();
+
+    for (int ii = 0; ii < atoms_num; ++ii)
+    {
+        const int i = (ii + i_offset) % atoms_num;
         const GintAtom* const atom_i = biggrid_->get_atom(i);
-        const Vec3i& r_i = atom_i->get_R();
+        const Vec3i &r_i = atom_i->get_R();
         const int iat_i = atom_i->get_iat();
         const int n_i = atoms_phi_len_[i];
+        const int phi_offset_i = atom_phi_offset_(i);
 
-        for (int j = 0; j < biggrid_->get_atoms_num(); ++j)
+        int prev_iat_j = -1;
+        hamilt::AtomPair<double> *pair_ij = nullptr;
+
+        for (int j = 0; j < atoms_num; ++j)
         {
             const GintAtom* const atom_j = biggrid_->get_atom(j);
-            const Vec3i& r_j = atom_j->get_R();
             const int iat_j = atom_j->get_iat();
-            const int n_j = atoms_phi_len_[j];
 
             if (part == TriPart::Upper && iat_i > iat_j)
             {
@@ -407,32 +604,43 @@ void PhiOperator::phi_mul_phi(
                 continue;
             }
 
-            hamilt::BaseMatrix<double>* const result = hr.find_matrix(iat_i, iat_j, r_i - r_j);
-
-            if (result == nullptr)
-            {
-                continue;
-            }
-
-            const int start_idx = get_atom_pair_start_end_idx_(i, j).first;
-            const int end_idx = get_atom_pair_start_end_idx_(i, j).second;
-            const int len = end_idx - start_idx + 1;
-
+            const std::pair<int, int> &range = get_atom_pair_start_end_idx_(i, j);
+            const int start_idx = range.first;
+            const int len = range.second - start_idx + 1;
             if (len <= 0)
             {
                 continue;
             }
 
-            tmp_hr.resize(n_i * n_j);
-            ModuleBase::GlobalFunc::ZEROS(tmp_hr.data(), n_i * n_j);
+            if (iat_j != prev_iat_j)
+            {
+                prev_iat_j = iat_j;
+                pair_ij = hr.find_pair(iat_i, iat_j);
+            }
+            if (pair_ij == nullptr)
+            {
+                continue;
+            }
 
-            constexpr Tin alpha = 1, beta = 1;
-            BlasConnector::gemm(
-                'T', 'N', n_i, n_j, len, alpha, phi_i + start_idx * cols_ + atoms_startidx_[i], cols_,
-                phi_j + start_idx * cols_ + atoms_startidx_[j], cols_, beta, tmp_hr.data(), n_j,
-                base_device::AbacusDevice_t::CpuDevice);
+            hamilt::BaseMatrix<double> *result =
+                is_gamma ? pair_ij->find_matrix(0, 0, 0) : pair_ij->find_matrix(r_i - atom_j->get_R());
+            if (result == nullptr)
+            {
+                continue;
+            }
 
-            result->add_array_ts(tmp_hr.data());
+            const int n_j = atoms_phi_len_[j];
+            const int input_start_i = phi_offset_i + start_idx * n_i;
+            const int input_start_j = atom_phi_offset_(j) + start_idx * n_j;
+            Tin *tmp_hr = get_tmp_hr_buf(tmp_hr_double_, tmp_hr_float_, static_cast<size_t>(n_i) * n_j, static_cast<Tin *>(nullptr));
+
+            constexpr Tin alpha = 1, beta = 0;
+            record_gemm('T', n_i, n_j, len, n_i, n_j, n_j, 0);
+            small_gemm_tn(
+                n_i, n_j, len, alpha, phi_i + input_start_i, n_i,
+                phi_j + input_start_j, n_j, beta, tmp_hr, n_j);
+
+            result->add_array_ts(tmp_hr);
         }
     }
 }
@@ -474,9 +682,16 @@ template <typename Tin>
 void PhiOperator::phi_dot_phi(const Tin *const phi_i, const double *const phi_j, double *const rho) const
 {
     std::vector<double> buf;
-    for (int i = 0; i < biggrid_->get_mgrids_num(); ++i)
+    for (int i = 0; i < rows_; ++i)
     {
-        rho[mgrid_lidx_[i]] += dotc_mixed(cols_, phi_j + i * cols_, phi_i + i * cols_, buf);
+        double sum = 0.0;
+        for (int j = 0; j < biggrid_->get_atoms_num(); ++j)
+        {
+            const int nw = atoms_phi_len_[j];
+            const int start = atom_phi_offset_(j) + i * nw;
+            sum += dotc_mixed(nw, phi_j + start, phi_i + start, buf);
+        }
+        rho[mgrid_lidx_[i]] += sum;
     }
 }
 

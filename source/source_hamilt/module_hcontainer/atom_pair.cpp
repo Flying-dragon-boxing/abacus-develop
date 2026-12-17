@@ -228,8 +228,9 @@ AtomPair<T>::AtomPair(const int &atom_i_, const int &atom_j_) : atom_i(atom_i_),
 // copy constructor
 template <typename T>
 AtomPair<T>::AtomPair(const AtomPair<T> &other, T *data_pointer)
-    : R_index(other.R_index), paraV(other.paraV), atom_i(other.atom_i), atom_j(other.atom_j), row_ap(other.row_ap),
-      col_ap(other.col_ap), row_size(other.row_size), col_size(other.col_size)
+    : R_index(other.R_index), r_hash_table_(other.r_hash_table_), r_hash_mask_(other.r_hash_mask_), paraV(other.paraV),
+      atom_i(other.atom_i), atom_j(other.atom_j), row_ap(other.row_ap), col_ap(other.col_ap),
+      row_size(other.row_size), col_size(other.col_size)
 {
     if (data_pointer == nullptr)
     {
@@ -266,6 +267,7 @@ void AtomPair<T>::allocate(T *data_array, bool is_zero)
             data_array += this->get_size();
         }
     }
+    this->build_r_hash_();
 }
 
 // set_zero
@@ -286,6 +288,8 @@ AtomPair<T> &AtomPair<T>::operator=(const AtomPair<T> &other)
     {
         R_index = other.R_index;
         values = other.values;
+        r_hash_table_ = other.r_hash_table_;
+        r_hash_mask_ = other.r_hash_mask_;
         paraV = other.paraV;
         atom_i = other.atom_i;
         atom_j = other.atom_j;
@@ -300,11 +304,12 @@ AtomPair<T> &AtomPair<T>::operator=(const AtomPair<T> &other)
 // move constructor
 template <typename T>
 AtomPair<T>::AtomPair(AtomPair<T> &&other) noexcept
-    : R_index(std::move(other.R_index)), values(std::move(other.values)), paraV(other.paraV), atom_i(other.atom_i),
-      atom_j(other.atom_j), row_ap(other.row_ap), col_ap(other.col_ap), row_size(other.row_size),
-      col_size(other.col_size)
+    : R_index(std::move(other.R_index)), values(std::move(other.values)), r_hash_table_(std::move(other.r_hash_table_)),
+      r_hash_mask_(other.r_hash_mask_), paraV(other.paraV), atom_i(other.atom_i), atom_j(other.atom_j),
+      row_ap(other.row_ap), col_ap(other.col_ap), row_size(other.row_size), col_size(other.col_size)
 {
     other.paraV = nullptr;
+    other.r_hash_mask_ = 0;
 }
 
 // move assignment operator
@@ -315,6 +320,9 @@ AtomPair<T> &AtomPair<T>::operator=(AtomPair<T> &&other) noexcept
     {
         R_index = std::move(other.R_index);
         values = std::move(other.values);
+        r_hash_table_ = std::move(other.r_hash_table_);
+        r_hash_mask_ = other.r_hash_mask_;
+        other.r_hash_mask_ = 0;
         paraV = other.paraV;
         other.paraV = nullptr;
         atom_i = other.atom_i;
@@ -419,11 +427,78 @@ bool AtomPair<T>::identify(const int &atom_i_, const int &atom_j_) const
     }
 }
 
+template <typename T>
+void AtomPair<T>::reserve_R(int count)
+{
+    this->R_index.reserve(count);
+    this->values.reserve(count);
+}
+
+template <typename T>
+void AtomPair<T>::append_R_unchecked(int rx_in, int ry_in, int rz_in)
+{
+    this->invalidate_r_hash_();
+    this->R_index.push_back(ModuleBase::Vector3<int>(rx_in, ry_in, rz_in));
+    this->values.push_back(BaseMatrix<T>(this->row_size, this->col_size, nullptr));
+}
+
+template <typename T>
+void AtomPair<T>::build_r_hash_()
+{
+    const int n = static_cast<int>(this->R_index.size());
+    if (n <= 8)
+    {
+        this->invalidate_r_hash_();
+        return;
+    }
+    int cap = 16;
+    while (cap < 2 * n)
+    {
+        cap <<= 1;
+    }
+    this->r_hash_table_.assign(cap, -1);
+    this->r_hash_mask_ = cap - 1;
+    for (int i = 0; i < n; ++i)
+    {
+        const auto &r = this->R_index[i];
+        const uint32_t h = (static_cast<uint32_t>(r.x) * 73856093u)
+                         ^ (static_cast<uint32_t>(r.y) * 19349663u)
+                         ^ (static_cast<uint32_t>(r.z) * 83492791u);
+        int slot = static_cast<int>(h) & this->r_hash_mask_;
+        while (this->r_hash_table_[slot] >= 0)
+        {
+            slot = (slot + 1) & this->r_hash_mask_;
+        }
+        this->r_hash_table_[slot] = i;
+    }
+}
+
 // Helper function to find R index in R_index array
 template <typename T>
 int AtomPair<T>::find_R(const int &rx_in, const int &ry_in, const int &rz_in) const
 {
-    for (int i = 0; i < this->R_index.size(); i++)
+    if (!this->r_hash_table_.empty())
+    {
+        const uint32_t h = (static_cast<uint32_t>(rx_in) * 73856093u)
+                         ^ (static_cast<uint32_t>(ry_in) * 19349663u)
+                         ^ (static_cast<uint32_t>(rz_in) * 83492791u);
+        int slot = static_cast<int>(h) & this->r_hash_mask_;
+        while (true)
+        {
+            const int idx = this->r_hash_table_[slot];
+            if (idx < 0)
+            {
+                return -1;
+            }
+            const auto &r = this->R_index[idx];
+            if (r.x == rx_in && r.y == ry_in && r.z == rz_in)
+            {
+                return idx;
+            }
+            slot = (slot + 1) & this->r_hash_mask_;
+        }
+    }
+    for (int i = 0; i < static_cast<int>(this->R_index.size()); i++)
     {
         if (R_index[i].x == rx_in && R_index[i].y == ry_in && R_index[i].z == rz_in)
         {
@@ -436,14 +511,7 @@ int AtomPair<T>::find_R(const int &rx_in, const int &ry_in, const int &rz_in) co
 template <typename T>
 int AtomPair<T>::find_R(const ModuleBase::Vector3<int> &R_in) const
 {
-    for (int i = 0; i < this->R_index.size(); i++)
-    {
-        if (R_index[i] == R_in)
-        {
-            return i;
-        }
-    }
-    return -1;
+    return this->find_R(R_in.x, R_in.y, R_in.z);
 }
 
 // get_HR_values for no-const AtomPair
@@ -458,6 +526,7 @@ BaseMatrix<T> &AtomPair<T>::get_HR_values(int rx_in, int ry_in, int rz_in)
         return this->values[r_index];
     }
     // if not found, add a new BaseMatrix for this R index
+    this->invalidate_r_hash_();
     R_index.push_back(ModuleBase::Vector3<int>(rx_in, ry_in, rz_in));
     values.push_back(BaseMatrix<T>(this->row_size, this->col_size));
     values.back().allocate(nullptr, true);
@@ -589,6 +658,7 @@ void AtomPair<T>::merge(const AtomPair<T> &other, bool skip_R)
         // if not found, push_back this BaseMatrix to this->values
         if (r_index == -1)
         {
+            this->invalidate_r_hash_();
             this->R_index.push_back(ModuleBase::Vector3<int>(rx, ry, rz));
             this->values.push_back(matrix_tmp);
         }
@@ -609,6 +679,7 @@ void AtomPair<T>::merge(const AtomPair<T> &other, bool skip_R)
 template <typename T>
 void AtomPair<T>::merge_to_gamma()
 {
+    this->invalidate_r_hash_();
     // reset R_index to (0, 0, 0)
     this->R_index.clear();
     this->R_index.resize(0);
@@ -960,7 +1031,7 @@ T *AtomPair<T>::get_pointer(int ir) const
 template <typename T>
 size_t AtomPair<T>::get_memory_size() const
 {
-    size_t memory_size = sizeof(*this);
+    size_t memory_size = sizeof(*this) + this->r_hash_table_.capacity() * sizeof(int);
     for (int i = 0; i < this->values.size(); i++)
     {
         memory_size += this->values[i].get_memory_size();

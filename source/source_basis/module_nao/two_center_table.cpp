@@ -25,6 +25,7 @@ void TwoCenterTable::build(const RadialCollection& bra,
     op_ = op;
     nr_ = nr;
     rmax_ = cutoff;
+    dr_ = rmax_ / (nr_ - 1);
 
     nchi_ket_.resize({ket.ntype(), ket.lmax() + 1});
     std::fill(nchi_ket_.data<int>(), nchi_ket_.data<int>() + nchi_ket_.NumElements(), 0);
@@ -33,7 +34,7 @@ void TwoCenterTable::build(const RadialCollection& bra,
             nchi_ket_.get_value<int>(itype, l) = ket.nzeta(itype, l);
 
     rgrid_ = new double[nr_];
-    double dr = rmax_ / (nr_ - 1);
+    const double dr = dr_;
     std::for_each(rgrid_, rgrid_ + nr_, [this, dr](double& r) { r = (&r - rgrid_) * dr; });
 
     // index the table by generating a map from (itype1, l1, izeta1, itype2, l2, izeta2, l) to a row index
@@ -97,9 +98,15 @@ void TwoCenterTable::lookup(const int itype1,
         return;
     }
 
-    const double* tab = table(itype1, l1, izeta1, itype2, l2, izeta2, l, false);
-    const double* dtab = table(itype1, l1, izeta1, itype2, l2, izeta2, l, true);
-    ModuleBase::CubicSpline::eval(nr_, rgrid_, tab, dtab, 1, &R, val, dval, d2val);
+#ifdef __DEBUG
+    assert(is_present(itype1, l1, izeta1, itype2, l2, izeta2, l));
+#endif
+    const int itab = index_map_.get_value<int>(itype1, l1, izeta1, itype2, l2, izeta2, l);
+    const double* tab = table_.inner_most_ptr<double>(itab);
+    const double* dtab = dtable_.inner_most_ptr<double>(itab);
+    // Clamp to (nr_ - 1) * dr_ to avoid 1-ULP overshoot past xmax when R == rmax_.
+    const double R_eval = std::min(R, (nr_ - 1) * dr_);
+    ModuleBase::CubicSpline::eval(nr_, 0.0, dr_, tab, dtab, 1, &R_eval, val, dval, d2val);
 }
 
 int& TwoCenterTable::table_index(const NumericalRadial* it1, const NumericalRadial* it2, const int l)
@@ -113,6 +120,7 @@ void TwoCenterTable::cleanup()
     ntab_ = 0;
     nr_ = 0;
     rmax_ = 0.0;
+    dr_ = 0.0;
     delete[] rgrid_;
     rgrid_ = nullptr;
 

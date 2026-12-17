@@ -233,6 +233,49 @@ void CubicSpline::build(
 }
 
 
+namespace
+{
+
+// Evaluate a single cubic Hermite spline segment at local offset w in [0, dx].
+inline void eval_segment(
+    double w,
+    double dx,
+    double inv_dx,
+    double inv_dx2,
+    double y0,
+    double y1,
+    double dy0,
+    double dy1,
+    double* y_out,
+    double* dy_out,
+    double* d2y_out
+)
+{
+    const double dd = (y1 - y0) * inv_dx;
+    const double c0 = y0;
+    const double c1 = dy0;
+    const double c3 = (c1 + dy1 - 2.0 * dd) * inv_dx2;
+    const double c2 = (dd - c1) * inv_dx - c3 * dx;
+
+    if (y_out)
+    {
+        *y_out = ((c3 * w + c2) * w + c1) * w + c0;
+    }
+    if (dy_out)
+    {
+        *dy_out = (3.0 * c3 * w + 2.0 * c2) * w + c1;
+    }
+    if (d2y_out)
+    {
+        *d2y_out = 6.0 * c3 * w + 2.0 * c2;
+    }
+}
+
+constexpr int kSplineStackBatch = 64;
+
+} // namespace
+
+
 void CubicSpline::eval(
     int n,
     const double* x,
@@ -247,13 +290,47 @@ void CubicSpline::eval(
 {
     _validate_eval(n, {}, x, y, dy, n_interp, x_interp);
 
-    // indices of the polynomial segments that contain x_interp
-    std::vector<int> _ind(n_interp);
-    std::transform(x_interp, x_interp + n_interp, _ind.begin(),
-        [n, x](double x_i) { return _index(n, x, x_i); });
+    if (n_interp == 0)
+    {
+        return;
+    }
 
-    std::vector<double> buffer(n_interp * 5);
-    double* _w = buffer.data();
+    // Fast path for single-point evaluation: avoid any heap allocations.
+    if (n_interp == 1)
+    {
+        const int p = _index(n, x, x_interp[0]);
+        const double dx = x[p + 1] - x[p];
+        const double inv_dx = 1.0 / dx;
+        eval_segment(
+            x_interp[0] - x[p], dx, inv_dx, inv_dx * inv_dx,
+            y[p], y[p + 1], dy[p], dy[p + 1],
+            y_interp, dy_interp, d2y_interp
+        );
+        return;
+    }
+
+    int ind_stack[kSplineStackBatch];
+    double buf_stack[kSplineStackBatch * 5];
+    std::vector<int> ind_heap;
+    std::vector<double> buf_heap;
+
+    int* _ind = ind_stack;
+    double* buffer = buf_stack;
+    if (n_interp > kSplineStackBatch)
+    {
+        ind_heap.resize(n_interp);
+        buf_heap.resize(n_interp * 5);
+        _ind = ind_heap.data();
+        buffer = buf_heap.data();
+    }
+
+    // indices of the polynomial segments that contain x_interp
+    for (int i = 0; i < n_interp; ++i)
+    {
+        _ind[i] = _index(n, x, x_interp[i]);
+    }
+
+    double* _w = buffer;
     double* _c0 = _w + n_interp;
     double* _c1 = _c0 + n_interp;
     double* _c2 = _c1 + n_interp;
@@ -291,20 +368,53 @@ void CubicSpline::eval(
 {
     _validate_eval(n, {x0, dx}, nullptr, y, dy, n_interp, x_interp);
 
-    // indices of the polynomial segments that contain x_interp
-    std::vector<int> _ind(n_interp);
-    std::transform(x_interp, x_interp + n_interp, _ind.begin(),
-        [n, x0, dx](double x_i) { return _index(n, x0, dx, x_i); });
+    if (n_interp == 0)
+    {
+        return;
+    }
 
-    std::vector<double> buffer(n_interp * 5);
-    double* _w = buffer.data();
+    const double inv_dx = 1.0 / dx;
+    const double inv_dx2 = inv_dx * inv_dx;
+
+    // Fast path for single-point evaluation: avoid any heap allocations.
+    if (n_interp == 1)
+    {
+        const int p = _index(n, x0, dx, x_interp[0]);
+        eval_segment(
+            x_interp[0] - x0 - p * dx, dx, inv_dx, inv_dx2,
+            y[p], y[p + 1], dy[p], dy[p + 1],
+            y_interp, dy_interp, d2y_interp
+        );
+        return;
+    }
+
+    int ind_stack[kSplineStackBatch];
+    double buf_stack[kSplineStackBatch * 5];
+    std::vector<int> ind_heap;
+    std::vector<double> buf_heap;
+
+    int* _ind = ind_stack;
+    double* buffer = buf_stack;
+    if (n_interp > kSplineStackBatch)
+    {
+        ind_heap.resize(n_interp);
+        buf_heap.resize(n_interp * 5);
+        _ind = ind_heap.data();
+        buffer = buf_heap.data();
+    }
+
+    // indices of the polynomial segments that contain x_interp
+    for (int i = 0; i < n_interp; ++i)
+    {
+        _ind[i] = _index(n, x0, dx, x_interp[i]);
+    }
+
+    double* _w = buffer;
     double* _c0 = _w + n_interp;
     double* _c1 = _c0 + n_interp;
     double* _c2 = _c1 + n_interp;
     double* _c3 = _c2 + n_interp;
 
-    double inv_dx = 1.0 / dx;
-    double inv_dx2 = inv_dx * inv_dx;
     for (int i = 0; i < n_interp; ++i)
     {
         int p = _ind[i];
@@ -524,15 +634,17 @@ void CubicSpline::_cubic(
 
 int CubicSpline::_index(int n, const double* knots, double x)
 {
-    int i = (std::upper_bound(knots, knots + n, x) - knots) - 1;
-    return i - (i == n - 1);
+    int i = static_cast<int>(std::upper_bound(knots, knots + n, x) - knots) - 1;
+    if (i < 0) return 0;
+    return i >= n - 1 ? n - 2 : i;
 }
 
 
 int CubicSpline::_index(int n, double x0, double dx, double x)
 {
-    int i = (x - x0) / dx;
-    return i - (i == n - 1);
+    int i = static_cast<int>((x - x0) / dx);
+    if (i < 0) return 0;
+    return i >= n - 1 ? n - 2 : i;
 }
 
 

@@ -8,6 +8,7 @@
 
 #include <cassert>
 #include <complex>
+#include <cstdint>
 #include <tuple>
 #include <vector>
 
@@ -209,6 +210,9 @@ class AtomPair
     // interface for get (rx, ry, rz) of index-th R-index in this->R_index, the return should be
     // ModuleBase::Vector3<int>
     ModuleBase::Vector3<int> get_R_index(const int &index) const;
+    // append a batch of unique (rx, ry, rz) entries (pre-sized) before allocation
+    void reserve_R(int count);
+    void append_R_unchecked(int rx_in, int ry_in, int rz_in);
     // interface for search (rx, ry, rz) in this->R_index, if found, return index, else return -1
     int find_R(const int &rx_in, const int &ry_in, const int &rz_in) const;
     int find_R(const ModuleBase::Vector3<int> &R_in) const;
@@ -408,6 +412,17 @@ class AtomPair
 
     // it contains containers for accessing matrix of this atom-pair
     std::vector<BaseMatrix<T>> values;
+
+    // Open-addressed hash index for O(1) find_R when R_index.size() > 8.
+    std::vector<int> r_hash_table_;
+    int r_hash_mask_ = 0;
+
+    void build_r_hash_();
+    void invalidate_r_hash_()
+    {
+        r_hash_table_.clear();
+        r_hash_mask_ = 0;
+    }
 
     // only for 2d-block
     const Parallel_Orbitals *paraV = nullptr;

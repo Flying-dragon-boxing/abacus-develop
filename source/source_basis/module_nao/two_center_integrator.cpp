@@ -67,14 +67,30 @@ void TwoCenterIntegrator::calculate(const int itype1,
 
     // generate all necessary real (solid) spherical harmonics
     const int lmax = l1 + l2;
-    std::vector<double> Rl_Y((lmax+1) * (lmax+1));
-    std::vector<double> grad_Rl_Y((lmax+1) * (lmax+1) * 3);
-    std::vector<std::vector<double>> hess_Rl_Y;
+    const int nlm_size = (lmax + 1) * (lmax + 1);
+    std::vector<double> Rl_Y(nlm_size);
+    ModuleBase::Ylm::rl_sph_harm(lmax, vR[0], vR[1], vR[2], Rl_Y);
 
-    // R^l * Y is necessary anyway
-    ModuleBase::Ylm::rl_sph_harm(l1 + l2, vR[0], vR[1], vR[2], Rl_Y);
-    if (grad_out || hess_out) ModuleBase::Ylm::grad_rl_sph_harm(l1 + l2, vR[0], vR[1], vR[2], Rl_Y.data(), grad_Rl_Y.data());
-    if (hess_out) ModuleBase::Ylm::hes_rl_sph_harm(l1 + l2, vR[0], vR[1], vR[2], hess_Rl_Y);
+    constexpr int kStackGradSize = 121 * 3; // sufficient for lmax <= 10
+    double grad_stack[kStackGradSize];
+    std::vector<double> grad_heap;
+    double* grad_Rl_Y = nullptr;
+    if (grad_out || hess_out)
+    {
+        if (nlm_size * 3 <= kStackGradSize)
+        {
+            grad_Rl_Y = grad_stack;
+        }
+        else
+        {
+            grad_heap.resize(nlm_size * 3);
+            grad_Rl_Y = grad_heap.data();
+        }
+        ModuleBase::Ylm::grad_rl_sph_harm(lmax, vR[0], vR[1], vR[2], Rl_Y.data(), grad_Rl_Y);
+    }
+
+    std::vector<std::vector<double>> hess_Rl_Y;
+    if (hess_out) ModuleBase::Ylm::hes_rl_sph_harm(lmax, vR[0], vR[1], vR[2], hess_Rl_Y);
 
     double tmp[3] = {0.0, 0.0, 0.0};
     double* S_by_Rl = tmp;
@@ -178,25 +194,114 @@ void TwoCenterIntegrator::snap(const int itype1,
         std::fill(out[i].begin(), out[i].end(), 0.0);
     }
 
-    int index = 0;
-    double tmp[3] = {0.0, 0.0, 0.0};
-    for (int l2 = 0; l2 <= table_.lmax_ket(); ++l2)
+    const double R = vR.norm();
+    if (R > table_.rmax() || m1 > l1 || m1 < -l1)
     {
+        if (R <= table_.rmax())
+        {
+            ModuleBase::WARNING("TwoCenterIntegrator", "m should be in range [-l, l].");
+        }
+        return;
+    }
+
+    // Precompute solid spherical harmonics once up to l1 + lmax_ket for all ket orbitals.
+    const int lmax_ket = table_.lmax_ket();
+    const int lmax_all = l1 + lmax_ket;
+    const int nlm_all = (lmax_all + 1) * (lmax_all + 1);
+    std::vector<double> Rl_Y(nlm_all);
+    ModuleBase::Ylm::rl_sph_harm(lmax_all, vR[0], vR[1], vR[2], Rl_Y);
+
+    constexpr int kStackGradSize = 121 * 3;
+    double grad_stack[kStackGradSize];
+    std::vector<double> grad_heap;
+    double* grad_Rl_Y = nullptr;
+    if (deriv)
+    {
+        if (nlm_all * 3 <= kStackGradSize)
+        {
+            grad_Rl_Y = grad_stack;
+        }
+        else
+        {
+            grad_heap.resize(nlm_all * 3);
+            grad_Rl_Y = grad_heap.data();
+        }
+        ModuleBase::Ylm::grad_rl_sph_harm(lmax_all, vR[0], vR[1], vR[2], Rl_Y.data(), grad_Rl_Y);
+    }
+
+    const ModuleBase::Vector3<double> uR = (R == 0.0 ? ModuleBase::Vector3<double>(0., 0., 1.) : vR / R);
+    const RealGauntTable& gaunt = RealGauntTable::instance();
+
+    constexpr int kStackLSize = 32;
+    double S_stack[kStackLSize];
+    double dS_stack[kStackLSize];
+    std::vector<double> S_heap;
+    std::vector<double> dS_heap;
+
+    int index = 0;
+    for (int l2 = 0; l2 <= lmax_ket; ++l2)
+    {
+        const int l_min = std::abs(l1 - l2);
+        const int l_max = l1 + l2;
+        const int n_l = (l_max - l_min) / 2 + 1;
+        double* S_arr = S_stack;
+        double* dS_arr = dS_stack;
+        if (n_l > kStackLSize)
+        {
+            S_heap.resize(n_l);
+            dS_heap.resize(n_l);
+            S_arr = S_heap.data();
+            dS_arr = dS_heap.data();
+        }
+
+        const int init_sign = (l1 - l2 - l_min) % 4 == 0 ? 1 : -1;
+
         for (int izeta2 = 0; izeta2 < table_.nchi_ket(itype2, l2); ++izeta2)
         {
+            // Radial table lookup depends only on (l2, izeta2, l, R), not m2.
+            for (int il = 0, l = l_min; l <= l_max; ++il, l += 2)
+            {
+                table_.lookup(itype1, l1, izeta1, itype2, l2, izeta2, l, R, &S_arr[il], deriv ? &dS_arr[il] : nullptr);
+            }
+
             // NOTE: here the order of m is consistent with the rest of ABACUS
             // i.e., 0, 1, -1, 2, -2, 3, -3, ...
             // whether it should be rearranged to -l, -l+1, ..., l will be studied later
-            for (int mm2 = 0; mm2 <= 2*l2; ++mm2)
+            for (int mm2 = 0; mm2 <= 2 * l2; ++mm2)
             {
-                int m2 = (mm2 % 2 == 0) ? -mm2 / 2 : (mm2 + 1) / 2;
-                calculate(itype1, l1, izeta1, m1, itype2, l2, izeta2, m2, vR, &out[0][index], deriv ? tmp : nullptr);
+                const int m2 = (mm2 % 2 == 0) ? -mm2 / 2 : (mm2 + 1) / 2;
+                double val = 0.0;
+                double gx = 0.0, gy = 0.0, gz = 0.0;
 
+                int sign = init_sign;
+                for (int il = 0, l = l_min; l <= l_max; ++il, l += 2)
+                {
+                    const double S_by_Rl = S_arr[il];
+                    const double d_S_by_Rl = deriv ? dS_arr[il] : 0.0;
+                    for (int m = -l; m <= l; ++m)
+                    {
+                        const double G = gaunt(l1, l2, l, m1, m2, m);
+                        const int lm_idx = ylm_index(l, m);
+                        const double sG = sign * G;
+                        val += sG * S_by_Rl * Rl_Y[lm_idx];
+                        if (deriv)
+                        {
+                            const double rly = Rl_Y[lm_idx];
+                            const double* g = &grad_Rl_Y[lm_idx * 3];
+                            gx += sG * (d_S_by_Rl * uR[0] * rly + S_by_Rl * g[0]);
+                            gy += sG * (d_S_by_Rl * uR[1] * rly + S_by_Rl * g[1]);
+                            gz += sG * (d_S_by_Rl * uR[2] * rly + S_by_Rl * g[2]);
+                        }
+                    }
+                    sign = -sign;
+                }
+
+                out[0][index] = val;
                 if (deriv)
                 {
-                    out[1][index] = tmp[0];
-                    out[2][index] = tmp[1];
-                    out[3][index] = tmp[2];
+                    out[1][index] = gx;
+                    out[2][index] = gy;
+                    out[3][index] = gz;
                 }
 
                 ++index;

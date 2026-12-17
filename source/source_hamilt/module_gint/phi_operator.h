@@ -3,6 +3,7 @@
 
 #include "big_grid.h"
 #include "source_hamilt/module_hcontainer/hcontainer.h"
+#include <cstdint>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -37,13 +38,13 @@ class PhiOperator
     int get_rows() const { return rows_; }
     int get_cols() const { return cols_; }
 
-    // get phi of the big grid
-    // the dimension of phi is num_mgrids * (\sum_{i=0}^{atoms_->size()} atoms_[i]->nw)
+    // get phi of the big grid, packed as [atom][mgrid][nw]
+    // each atom occupies num_mgrids * nw contiguous values
     template <typename T>
     void set_phi(T *phi) const;
 
     // get phi and the gradient of phi of the big grid
-    // the dimension of phi and dphi is num_mgrids * (\sum_{i=0}^{atoms_->size()} atoms_[i]->nw)
+    // phi and dphi are packed as [atom][mgrid][nw]
     // if you do not need phi, you can set phi to nullptr.
     void set_phi_dphi(
         double *phi,
@@ -52,7 +53,7 @@ class PhiOperator
         double *dphi_z) const;
 
     // get the hessian of the wave function values of the big grid
-    // the dimension of ddphi is num_mgrids * (\sum_{i=0}^{atoms_->size()} atoms_[i]->nw)
+    // ddphi is packed as [atom][mgrid][nw]
     void set_ddphi(
         double *ddphi_xx,
         double *ddphi_xy,
@@ -145,7 +146,9 @@ class PhiOperator
         return atom_pair_range_[(2 * biggrid_->get_atoms_num() - x + 1) * x / 2 + y];
     }
 
-    bool is_atom_on_mgrid(int atom_idx, int mgrid_idx) const { return is_atom_on_mgrid_[atom_idx * rows_ + mgrid_idx]; }
+    bool is_atom_on_mgrid(int atom_idx, int mgrid_idx) const { return is_atom_on_mgrid_[atom_idx * rows_ + mgrid_idx] != 0; }
+
+    int atom_phi_offset_(int atom_idx) const { return rows_ * atoms_startidx_[atom_idx]; }
 
     // the row number of the phi matrix
     // rows_ = biggrid_->get_mgrids_num()
@@ -166,8 +169,15 @@ class PhiOperator
     std::vector<std::vector<Vec3d>> atom_rcoords_;
 
     // record whether the atom affects the meshgrid
-    // is_atom_on_mgrid_[i * rows_ + j] = true if the ith atom affects jhe ith meshgrid, otherwise false
-    std::vector<bool> is_atom_on_mgrid_;
+    // is_atom_on_mgrid_[i * rows_ + j] = 1 if the ith atom affects jth meshgrid, otherwise 0
+    std::vector<uint8_t> is_atom_on_mgrid_;
+
+    // bitmask per atom when rows_ <= 64 for O(1) pair range intersection
+    std::vector<uint64_t> atom_mgrid_masks_;
+
+    // reusable scratch buffers for phi_mul_phi to avoid per-call heap allocations
+    mutable std::vector<double> tmp_hr_double_;
+    mutable std::vector<float> tmp_hr_float_;
 
     // the start index of the phi of each atom
     std::vector<int> atoms_startidx_;

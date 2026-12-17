@@ -3,6 +3,7 @@
 #include "source_base/parallel_cell.h"
 #include "source_base/parallel_common.h"
 #include "source_base/parallel_reduce.h"
+#include "source_base/timer.h"
 #include "source_hamilt/module_xc/general_exx_info.h"
 #include "stress_pw.h"
 
@@ -17,6 +18,9 @@ void Stress_PW<FPTYPE, Device>::stress_exx(
     const UnitCell &ucell,
     const General_Exx_Info &exx_info)
 {
+    ModuleBase::TITLE("Stress_PW", "stress_exx");
+    ModuleBase::timer::start("Stress_PW", "stress_exx");
+
     bool gamma_extrapolation = exx_info.gamma_extrapolation;
     bool is_mp = p_kv->get_is_mp();
 #ifdef __MPI
@@ -37,12 +41,12 @@ void Stress_PW<FPTYPE, Device>::stress_exx(
     using delmem_complex_op = base_device::memory::delete_memory_op<T, Device>;
     using delmem_real_op = base_device::memory::delete_memory_op<Real, Device>;
 
-    int nks = wfcpw->nks;
-    int nqs = wfcpw->nks; // currently q-points downsampling is not supported
-    double omega = ucell.omega;
-    double tpiba = ucell.tpiba;
-    double tpiba2 = ucell.tpiba2;
-    double omega_inv = 1.0 / omega;
+    const int nks = wfcpw->nks;
+    const int nqs = wfcpw->nks; // currently q-points downsampling is not supported
+    const double omega = ucell.omega;
+    const double tpiba = ucell.tpiba;
+    const double tpiba2 = ucell.tpiba2;
+    const double omega_inv = 1.0 / omega;
 
     // Consistent with OperatorEXXPW: the EXX pair density only carries the
     // ecut_exx G-sphere (rhopw_dev there), so truncate the stress sum to the
@@ -50,7 +54,6 @@ void Stress_PW<FPTYPE, Device>::stress_exx(
     // exx_info.ecut_exx is already resolved: ecutexx when set, else ecutrho.
     const double ggecut_exx = exx_info.ecut_exx / tpiba2;
     const int nspin = p_kv->para_k.nspin;
-    const double spin_deg = nspin == 1 ? 2.0 : 1.0;
     const int my_pool = p_kv->para_k.my_pool;
     const int my_rank = ModuleBase::world_comm_domain().rank();
     std::vector<std::vector<double>> fock_div;
@@ -59,21 +62,29 @@ void Stress_PW<FPTYPE, Device>::stress_exx(
         exx_info.coulomb_param, *p_kv, *wfcpw, *rhopw, wfcpw->gk_ecut, exx_info.ecut_exx, gamma_extrapolation, omega,
         nspin, my_rank, my_pool, &fock_div, &erfc_div);
 
+    // Precompute the strain derivative of the q=0 Gygi-Baldereschi singularity
+    // correction (exx_div) once for this geometry.
+    ModuleBase::matrix div_stress(3, 3);
+    div_stress.zero_out();
+    hamilt::exx_divergence_stress(
+        p_kv, wfcpw, rhopw, tpiba, ggecut_exx, gamma_extrapolation, exx_info.coulomb_param, div_stress);
+
     // allocate space
     T *psi_nk_real = nullptr;
     T *psi_mq_real = nullptr;
     T *density_real = nullptr;
     T *density_recip = nullptr;
-    Real *pot = nullptr; // This factor is 2x of the potential in 10.1103/PhysRevB.73.125120
-    Real *pot_stress = nullptr;
+    Real *pot = nullptr;
+    Real *pot_dqq = nullptr; // -2 * d(pot)/d(q^2), summed over kernels
 
     resmem_complex_op()(psi_nk_real, wfcpw->nrxx);
     resmem_complex_op()(psi_mq_real, wfcpw->nrxx);
     resmem_complex_op()(density_real, rhopw->nrxx);
     resmem_complex_op()(density_recip, rhopw->npw);
     resmem_real_op()(pot, rhopw->npw);
-    resmem_real_op()(pot_stress, rhopw->npw);
+    resmem_real_op()(pot_dqq, rhopw->npw);
 
+    // calculate the stress: sigma_{ab} = -(1/Omega) dE_exx / d(eps_{ab})
     for (int ik = 0; ik < nks; ik++)
     {
         for (int nband = 0; nband < d_psi_in->get_nbands(); nband++)
@@ -93,7 +104,7 @@ void Stress_PW<FPTYPE, Device>::stress_exx(
                     p_kv, wfcpw, rhopw, pot, tpiba, gamma_extrapolation, omega, ik, iq, true, exx_info.coulomb_param,
                     fock_div, erfc_div);
                 hamilt::get_exx_stress_potential<Real, Device>(
-                    p_kv, wfcpw, rhopw, pot_stress, tpiba, gamma_extrapolation, omega, ik, iq, exx_info.coulomb_param);
+                    p_kv, wfcpw, rhopw, pot_dqq, tpiba, gamma_extrapolation, omega, ik, iq, exx_info.coulomb_param);
                 for (int mband = 0; mband < d_psi_in->get_nbands(); mband++)
                 {
                     if (hamilt::skip_exx_band(wg(iq, mband)))
@@ -115,14 +126,19 @@ void Stress_PW<FPTYPE, Device>::stress_exx(
                     // density in reciprocal space
                     rhopw->real2recip(density_real, density_recip);
 
-                    // really calculate the stress
+                    // pure occupations f = wg / wk; divide by the q-mesh
+                    // size nqs to apply the uniform q-point BZ weight,
+                    // and by wk[ik] to convert wg(ik) into the occupation.
+                    const double exx_weight = wg(ik, nband) * wg(iq, mband) / nqs / p_kv->wk[ik];
+                    const double prefactor = exx_info.hybrid_alpha * 0.5 * exx_weight;
 
                     // for alpha beta
                     for (int alpha = 0; alpha < 3; alpha++)
                     {
                         for (int beta = alpha; beta < 3; beta++)
                         {
-                            int delta_ab = (alpha == beta) ? 1 : 0;
+                            const double delta_ab = (alpha == beta) ? 1.0 : 0.0;
+                            const double div_stress_ab = div_stress(alpha, beta);
                             double sigma_ab_loc = 0.0;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) reduction(+ : sigma_ab_loc)
@@ -135,19 +151,22 @@ void Stress_PW<FPTYPE, Device>::stress_exx(
                                 }
                                 const ModuleBase::Vector3<double> kqg =
                                     wfcpw->kvec_c[ik] - wfcpw->kvec_c[iq] + rhopw->gcar[ig];
-                                double kqg_alpha = kqg[alpha] * tpiba;
-                                double kqg_beta = kqg[beta] * tpiba;
-                                // equation 10 of 10.1103/PhysRevB.73.125120
-                                double density_recip2 = std::real(density_recip[ig] * std::conj(density_recip[ig]));
-                                const int idx = ig;
-                                double pot_local = pot[idx];
-                                double pot_stress_local = pot_stress[idx];
-                                sigma_ab_loc +=
-                                    density_recip2 * pot_local * (kqg_alpha * kqg_beta * pot_stress_local - delta_ab);
+                                const double kqg2 = kqg.norm2() * tpiba2;
+                                const double kqg_alpha = kqg[alpha] * tpiba;
+                                const double kqg_beta = kqg[beta] * tpiba;
+                                const double density_recip2 = std::real(density_recip[ig] * std::conj(density_recip[ig]));
+                                const double pot_local = pot[ig];
+                                const double pot_dqq_local = pot_dqq[ig];
+                                // -(1/Omega) d(Omega |rho|^2 V(q^2))/d(eps_{ab})
+                                //   = |rho|^2 * ( -2 q_a q_b dV/dq^2 - V delta_ab )
+                                sigma_ab_loc += density_recip2 * (kqg_alpha * kqg_beta * pot_dqq_local - pot_local * delta_ab);
+                                if (kqg2 < 1e-8)
+                                {
+                                    sigma_ab_loc -= density_recip2 * div_stress_ab;
+                                }
                             }
 
-                            const double exx_weight = wg(ik, nband) * wg(iq, mband) / spin_deg;
-                            sigma(alpha, beta) -= exx_info.hybrid_alpha * 0.25 * sigma_ab_loc * exx_weight;
+                            sigma(alpha, beta) -= prefactor * sigma_ab_loc;
                         }
                     }
                 }
@@ -170,7 +189,8 @@ void Stress_PW<FPTYPE, Device>::stress_exx(
     delmem_complex_op()(density_real);
     delmem_complex_op()(density_recip);
     delmem_real_op()(pot);
-    delmem_real_op()(pot_stress);
+    delmem_real_op()(pot_dqq);
+    ModuleBase::timer::end("Stress_PW", "stress_exx");
 }
 
 template class Stress_PW<double, base_device::DEVICE_CPU>;

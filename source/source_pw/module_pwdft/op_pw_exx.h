@@ -411,6 +411,15 @@ void cal_exx_divs(
     std::vector<std::vector<double>> *fock_div,
     std::vector<std::vector<double>> *erfc_div);
 
+void exx_divergence_stress(const K_Vectors* kv,
+                           const ModulePW::PW_Basis_K* wfcpw,
+                           const ModulePW::PW_Basis* rhopw,
+                           double tpiba,
+                           double ggecut_exx,
+                           bool gamma_extrapolation,
+                           const CoulombParam& coulomb_param_in,
+                           ModuleBase::matrix& div_stress);
+
 } // namespace hamilt
 
 #endif // OPEXXPW_H

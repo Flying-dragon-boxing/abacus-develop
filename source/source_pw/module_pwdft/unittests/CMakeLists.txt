@@ -4,6 +4,26 @@ abacus_disable_feature_definitions(__ROCM)
 abacus_disable_feature_definitions(__EXX)
 
 addtest(
+  TARGET MODULE_PW_stress_exx
+  LIBS parameter base device planewave cell_info symmetry
+  SOURCES test_stress_exx.cpp
+          ../stress_exx.cpp
+          ../op_pw_exx_pot.cpp
+          ../../../source_psi/psi.cpp
+          ../../../source_cell/magnetism.cpp
+          ../../../source_cell/klist.cpp
+          ../../../source_cell/klist_io.cpp
+          ../../../source_cell/reciprocal_grid.cpp
+          ../../../source_cell/parallel_kpoints.cpp)
+set_tests_properties(MODULE_PW_stress_exx PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=1")
+add_test(
+  NAME MODULE_PW_stress_exx_mpi
+  COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
+          $<TARGET_FILE:MODULE_PW_stress_exx> ${MPIEXEC_POSTFLAGS})
+set_tests_properties(MODULE_PW_stress_exx_mpi PROPERTIES
+  ENVIRONMENT "OMP_NUM_THREADS=1" PROCESSORS 2)
+
+addtest(
   TARGET MODULE_PW_stress_ewa
   LIBS parameter base device planewave cell_info
   SOURCES test_stress_ewa.cpp
